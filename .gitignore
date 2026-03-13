@@ -1,0 +1,8 @@
+# Ignorer le fichier de verrouillage du bot
+bot.lock
+
+# Ignorer les fichiers temporaires Python
+__pycache__/
+*.pyc
+
+# Ignorer les fichiers spécifiques à ton système

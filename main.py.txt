@@ -1,0 +1,382 @@
+*** main.py
+
+# Importations
+import asyncio
+import random
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, CallbackContext
+from strategies import StrategyManager
+from utils import get_latest_results, update_history
+
+# Configuration initiale
+TOKEN = "7981479195:AAHO_qH2QnhhjEgXrFQJBiu8xCjLYH5Op_c"
+# chat_ids = ['-1002625928817']
+chat_ids = ['-1002410090876', '-1002595839679']
+admin_ids = [6009295755, 5927971184]
+
+# Gestion multilingue
+languages = {"fr": "Français", "tr": "Türkçe"}
+translations = {
+    "fr": {
+        "prediction": "<b>Prédiction</b> 🚩: {symbol}(Joueur)\nJeu 🏠: #N{game_number}\nRattrapage🛡: 2",
+        "bot_started": "Le bot a démarré.",
+        "bot_already_started": "❌ Le bot est déjà démarré.",
+        "bot_stopped": "Le bot a été arrêté.",
+        "bot_already_stopped": "❌ Le bot est déjà arrêté.",
+    },
+    "tr": {
+        "prediction": "<b>Tahmin</b> 🚩: {symbol}(Oyuncu)\nOda 🏠: #N{game_number}\nMartingale 🛡: 2",
+        "bot_started": "Bot başladı.",
+        "bot_already_started": "❌ Bot zaten çalışıyor.",
+        "bot_stopped": "Bot durduruldu.",
+        "bot_already_stopped": "❌ Bot zaten durdurulmuş.",
+    }
+}
+current_language = "fr"  # Langue par défaut
+
+# Variables globales
+bot_running = False
+prediction_history = []  # Historique des messages de prédiction
+history = {}  # Historique des résultats des jeux
+games_to_skip = 0  # Nombre de jeux à sauter après une validation ✅1️⃣ ou ✅2️⃣
+skipped_games = []  # Liste des numéros des jeux à sauter
+
+# Initialisation du gestionnaire de stratégies
+strategy_manager = StrategyManager()
+
+# Fonction pour vérifier et mettre à jour les prédictions
+async def check_predictions(context: CallbackContext):
+    global bot_running, history, games_to_skip, skipped_games
+
+    while bot_running:
+        await asyncio.sleep(10)  # Vérifier toutes les 10 secondes
+        print("[Vérification] Début du cycle de vérification...")
+        
+        # Récupérer les résultats récents depuis l'API
+        results = get_latest_results()
+        if not results:
+            print("[Vérification] Aucun résultat disponible depuis l'API.")
+            continue
+        
+        # Mettre à jour l'historique
+        history = update_history(results, history)
+        
+        # Si des jeux doivent être sautés, vérifier si les jeux sont terminés
+        if skipped_games:
+            # Vérifier si tous les jeux à sauter sont terminés
+            all_skipped_games_finished = all(
+                game_number in history and history[game_number]["is_finished"] for game_number in skipped_games
+            )
+            
+            if not all_skipped_games_finished:
+                print(f"[Saut] Jeux restants à sauter : {skipped_games}")
+                continue  # Attendre que les jeux soient terminés
+            
+            # Réinitialiser la liste des jeux à sauter une fois qu'ils sont terminés
+            skipped_games = []
+            print("[Saut] Tous les jeux à sauter sont terminés. Reprendre la stratégie.")
+        
+        # Générer une nouvelle prédiction si aucune n'est en attente
+        if not prediction_history and not skipped_games:
+            prediction = strategy_manager.generate_prediction(history)
+            if prediction:
+                prediction_text = translations[current_language]["prediction"].format(
+                    symbol=prediction["symbol"],
+                    game_number=prediction["game_number"]
+                )
+                message = f"{prediction_text}"
+                for chat_id in chat_ids:
+                    try:
+                        print(f"[Décompte] Envoi d'une nouvelle prédiction : {message}")
+                        sent_message = await context.bot.send_message(chat_id=chat_id, text=message, parse_mode="HTML")
+                        prediction_history.append({"message_id": sent_message.message_id, "data": prediction})
+                    except Exception as e:
+                        print(f"[Décompte] Erreur lors de l'affichage de la prédiction : {e}")
+        
+        # Vérifier les prédictions en attente
+        for prediction in prediction_history[:]:  # Utiliser une copie pour éviter les modifications pendant l'itération
+            if prediction["data"]["status"] is not None:
+                print(f"[Vérification] Prédiction déjà résolue : {prediction['data']}")
+                continue
+            
+            predicted_number = prediction["data"]["number"]  # Numéro brut pour la comparaison
+            initial_game_number = prediction["data"]["game_number"]  # Jeu initial
+            print(f"[Vérification] Vérification de la prédiction : {prediction['data']}")
+            
+            # Liste des jeux pertinents (initial + deux rattrapages)
+            relevant_games = [g for g in results if initial_game_number <= g["game_number"] <= initial_game_number + 2]
+            if not relevant_games:
+                print("[Vérification] Aucun jeu pertinent trouvé.")
+                continue
+            print(f"[Vérification] Jeux pertinents trouvés : {[g['game_number'] for g in relevant_games]}")
+            
+            # Vérifier chaque jeu pertinent
+            for result in relevant_games:
+                player_cards = result["player_cards"]
+                print(f"[Vérification] Jeu #{result['game_number']} - Cartes du joueur : {player_cards}")
+                if any(card["S"] == predicted_number for card in player_cards):
+                    print(f"[Vérification] Prédiction validée au jeu #{result['game_number']}.")
+                    prediction["data"]["status"] = "✅"
+                    prediction["data"]["result_game"] = result["game_number"]
+                    break
+            
+            # Si la prédiction n'a pas été validée, vérifier si elle peut encore être jouée
+            if prediction["data"]["status"] is None:
+                all_games_finished = all(g["is_finished"] for g in relevant_games)
+                if all_games_finished:
+                    print(f"[Vérification] Aucun jeu pertinent n'a validé la prédiction.")
+                    prediction["data"]["status"] = "❌"
+        
+        # Mettre à jour les messages de prédiction
+        for prediction in prediction_history[:]:
+            if prediction["data"]["status"] is not None:
+                status_symbol = prediction["data"]["status"]
+                result_game = prediction["data"]["result_game"]
+                index = ""
+                if status_symbol == "✅":
+                    if result_game == prediction["data"]["game_number"]:
+                        index = "0️⃣"
+                        games_to_skip = random.choice([2, 3])  # Sauter 2 ou 3 jeux
+                    elif result_game == prediction["data"]["game_number"] + 1:
+                        index = "1️⃣"
+                        games_to_skip = random.choice([2, 3])  # Sauter 2 ou 3 jeux
+                    elif result_game == prediction["data"]["game_number"] + 2:
+                        index = "2️⃣"
+                        games_to_skip = random.choice([2, 3, 4])  # Sauter 2, 3 ou 4 jeux
+                    
+                    # Définir les jeux à sauter
+                    if index in ["0️⃣", "1️⃣", "2️⃣"]:
+                        skipped_games = [result_game + i for i in range(1, games_to_skip + 1)]
+                        print(f"[Saut] Jeux à sauter : {skipped_games}")
+                
+                message = translations[current_language]["prediction"].format(
+                    symbol=prediction["data"]["symbol"],
+                    game_number=prediction["data"]["game_number"]
+                ) + f"{status_symbol}{index}"
+                
+                for chat_id in chat_ids:
+                    try:
+                        await context.bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=prediction["message_id"],
+                            text=message,
+                            parse_mode="HTML"
+                        )
+                    except Exception as e:
+                        print(f"[Mise à jour] Erreur lors de la mise à jour du message : {e}")
+                prediction_history.remove(prediction)
+
+# Commande /startbot
+async def start_bot(update: Update, context: CallbackContext):
+    global bot_running
+    user_id = update.effective_user.id
+    if user_id not in admin_ids:
+        await update.message.reply_text("Vous n'avez pas les permissions nécessaires.")
+        return
+    if bot_running:
+        await update.message.reply_text(translations[current_language]["bot_already_started"])
+        return
+    bot_running = True
+    print("[Bot] Démarrage du bot.")
+    await update.message.reply_text(translations[current_language]["bot_started"])
+    asyncio.create_task(check_predictions(context))
+
+# Commande /stopbot
+async def stop_bot(update: Update, context: CallbackContext):
+    global bot_running
+    user_id = update.effective_user.id
+    if user_id not in admin_ids:
+        await update.message.reply_text("Vous n'avez pas les permissions nécessaires.")
+        return
+    if not bot_running:
+        await update.message.reply_text(translations[current_language]["bot_already_stopped"])
+        return
+    bot_running = False
+    print("[Bot] Arrêt du bot.")
+    await update.message.reply_text(translations[current_language]["bot_stopped"])
+
+# Main
+def main():
+    print("[Main] Initialisation du bot...")
+    application = ApplicationBuilder().token(TOKEN).build()
+    application.add_handler(CommandHandler("startbot", start_bot))
+    application.add_handler(CommandHandler("stopbot", stop_bot))
+    application.run_polling()
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+*** strategies.py
+
+# from random import choice
+
+# # Mapping entre symboles visuels et numéros bruts
+# symbol_to_number = {
+#     "♣️": 1,  # Trèfle
+#     "♠️": 0,  # Pique
+#     "❤️": 3,  # Cœur
+#     "♦️": 2   # Carreau
+# }
+
+# # Mapping inverse pour convertir un numéro brut en symbole visuel
+# number_to_symbol = {v: k for k, v in symbol_to_number.items()}
+
+# class StrategyManager:
+#     def generate_prediction(self, history):
+#         """
+#         Génère une prédiction basée sur la stratégie actuelle.
+#         - On utilise la première carte du banquier pour prédire la carte future chez le joueur.
+#         - La prédiction est faite pour le jeu +2.
+#         """
+#         print(f"[Stratégie] Historique analysé : {history}")
+        
+#         # Parcourir les résultats dans l'ordre inverse pour trouver le dernier jeu terminé
+#         for game_number in sorted(history.keys(), reverse=True):
+#             game = history[game_number]
+            
+#             print(f"[Stratégie] Analyse du jeu #{game_number} : {game}")
+            
+#             # Ignorer les jeux non terminés ou sans cartes du banquier
+#             if not game["is_finished"] or not game.get("banker_cards"):
+#                 print(f"[Stratégie] Jeu #{game_number} ignoré : Non terminé ou sans cartes du banquier.")
+#                 continue
+            
+#             # Extraire la première carte du banquier
+#             first_card = game["banker_cards"][0]
+#             predicted_symbol = number_to_symbol[first_card["S"]]  # Convertir le symbole en texte
+#             predicted_number = first_card["S"]  # Utiliser le symbole comme numéro
+#             predicted_game_number = game_number + 2  # Ajouter +2 pour la prédiction
+            
+#             print(f"[Stratégie] Nouvelle prédiction générée : "
+#                   f"Symbole={predicted_symbol}, Numéro={predicted_number}, Jeu={predicted_game_number}")
+#             return {
+#                 "symbol": predicted_symbol,
+#                 "number": predicted_number,
+#                 "game_number": predicted_game_number,
+#                 "status": None,
+#                 "result_game": None,
+#                 "message_id": None
+#             }
+        
+#         print("[Stratégie] Aucune prédiction générée.")
+#         return None
+
+from random import choice
+
+# Mapping entre symboles visuels et numéros bruts
+symbol_to_number = {
+    "♣️": 1,  # Trèfle
+    "♠️": 0,  # Pique
+    "❤️": 3,  # Cœur
+    "♦️": 2   # Carreau
+}
+
+# Mapping inverse pour convertir un numéro brut en symbole visuel
+number_to_symbol = {v: k for k, v in symbol_to_number.items()}
+
+class StrategyManager:
+    def generate_prediction(self, history):
+        """
+        Génère une prédiction basée sur la stratégie actuelle.
+        - On utilise la première carte du banquier pour prédire la carte future chez le joueur.
+        - La prédiction est faite pour le jeu +2.
+        """
+        print(f"[Stratégie] Historique analysé : {history}")
+        
+        # Initialiser les variables pour le dernier jeu pertinent
+        last_unfinished_game = None  # Dernier jeu en cours
+        last_finished_game = None    # Dernier jeu terminé
+        
+        # Parcourir les résultats dans l'ordre inverse pour trouver le dernier jeu pertinent
+        for game_number in sorted(history.keys(), reverse=True):
+            game = history[game_number]
+            
+            print(f"[Stratégie] Analyse du jeu #{game_number} : {game}")
+            
+            # Ignorer les jeux sans cartes du banquier
+            if not game.get("banker_cards"):
+                print(f"[Stratégie] Jeu #{game_number} ignoré : Sans cartes du banquier.")
+                continue
+            
+            # Priorité aux jeux en cours
+            if not game["is_finished"]:
+                last_unfinished_game = {"game_number": game_number, **game}
+                break  # Arrêter dès qu'un jeu en cours est trouvé
+            
+            # Garder le dernier jeu terminé comme option de secours
+            if last_finished_game is None:
+                last_finished_game = {"game_number": game_number, **game}
+        
+        # Utiliser le dernier jeu en cours ou le dernier jeu terminé
+        selected_game = last_unfinished_game or last_finished_game
+        if not selected_game:
+            print("[Stratégie] Aucun jeu pertinent trouvé.")
+            return None
+        
+        # Extraire la première carte du banquier
+        first_card = selected_game["banker_cards"][0]
+        predicted_symbol = number_to_symbol[first_card["S"]]  # Convertir le symbole en texte
+        predicted_number = first_card["S"]  # Utiliser le symbole comme numéro
+        predicted_game_number = selected_game["game_number"] + 2  # Ajouter +2 pour la prédiction
+        
+        print(f"[Stratégie] Nouvelle prédiction générée : "
+            f"Symbole={predicted_symbol}, Numéro={predicted_number}, Jeu={predicted_game_number}")
+        return {
+            "symbol": predicted_symbol,
+            "number": predicted_number,
+            "game_number": predicted_game_number,
+            "status": None,
+            "result_game": None,
+            "message_id": None
+        }
+
+
+
+*** utils.py
+
+import requests
+
+def get_latest_results():
+    try:
+        print("[API] Récupération des résultats depuis l'API...")
+        API_URL = "https://1xbet-new.com/LiveFeed/GetChampZip?champ=2050671"
+        response = requests.get(API_URL, timeout=30)
+        data = response.json()
+        if "Value" in data and "G" in data["Value"]:
+            games = data["Value"]["G"]
+            results = []
+            for game in games:
+                game_number = int(game["DI"])  # Numéro du jeu
+                player_cards_raw = game["SC"]["S"][0]["Value"]  # Cartes du joueur (format brut)
+                banker_cards_raw = game["SC"]["S"][1]["Value"]  # Cartes du banquier (format brut)
+                player_cards = eval(player_cards_raw)  # Convertir en liste Python
+                banker_cards = eval(banker_cards_raw)  # Convertir en liste Python
+                is_game_finished = game["SC"].get("CPS", "") == "Игра завершена"  # Vérifier si le jeu est terminé
+                results.append({
+                    "game_number": game_number,
+                    "player_cards": player_cards,
+                    "banker_cards": banker_cards,
+                    "is_finished": is_game_finished
+                })
+                print(f"[API] Jeu #{game_number} - Cartes du joueur : {player_cards}, Cartes du banquier : {banker_cards}, Terminé : {is_game_finished}")
+            return results
+    except Exception as e:
+        print(f"[API] Erreur lors de la récupération des résultats : {e}")
+    return []
+
+def update_history(results, history):
+    print("[Historique] Mise à jour de l'historique des résultats...")
+    for result in results:
+        if result["is_finished"]:
+            game_number = result["game_number"]
+            if game_number not in history:  # Éviter les doublons
+                history[game_number] = {
+                    "player_cards": result["player_cards"],
+                    "banker_cards": result["banker_cards"],
+                    "is_finished": result["is_finished"]
+                }
+                print(f"[Historique] Jeu #{game_number} ajouté à l'historique.")
+    return history
